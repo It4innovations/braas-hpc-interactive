@@ -322,7 +322,12 @@ def GetDAQueueScript(ClusterId, CommandTemplateId, braas_hpc_remote_path=None):
         return gpu_cores, f'{GetInteractiveScriptsRemotePath()}/scripts/{scripts_dir}/run_interactive_gpu.sh'
 
     if braas_hpc_remote_path is None:
-        braas_hpc_remote_path = braas_hpc.raas_pref.preferences().raas_scripts_remote_path
+        pref = braas_hpc.raas_pref
+        if hasattr(pref, 'scripts_path_for_preset'):
+            # the cluster preset may have its own scripts remote path
+            braas_hpc_remote_path = pref.scripts_path_for_preset(pref.current_preset())
+        else:
+            braas_hpc_remote_path = pref.preferences().raas_scripts_remote_path
     return braas_hpc.raas_config.GetDAQueueScript(ClusterId, CommandTemplateId, braas_hpc_remote_path)
 
 

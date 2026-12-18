@@ -32,7 +32,7 @@ bl_info = {
     "author" : "Milan Jaros, Petr Strakos, Lubomir Riha",
     "description" : "Rendering-as-a-service for Blender on HPC with Interactive support",
     "blender" : (5, 2, 0),
-    "version" : (5, 2, 0),
+    "version" : (5, 2, 1),
     "location" : "Addon Preferences panel",
     "doc_url" : "https://github.com/It4innovations/braas-hpc-interactive/",
     "category" : "System",

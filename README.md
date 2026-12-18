@@ -66,9 +66,9 @@ The server scripts that are implemented (`scripts/<cluster>/interactive/run_<typ
 
 ### Local Machine
 - **Blender**: 5.2 or newer (tested with Blender 5.2.5 LTS and 5.3.0)
-- **Add-ons** (version 5.2.0):
+- **Add-ons** (BRaaS-HPC and BRaaS-HPC-RenderEngine 5.2.1, the composers 5.2.0):
   - [BRaaS-HPC](https://github.com/It4innovations/braas-hpc) (required): cluster presets, SSH connection, job submission and job list. BRaaS-HPC-Interactive does not work without it.
-  - [BRaaS-HPC-RenderEngine](https://github.com/It4innovations/braas-hpc-renderengine-addon) (needed to see the image): the **BRaaS-HPC** render engine for the viewport. Its **Server** panel **Port** is also the port of the interactive server. The release zip of the RenderEngine contains the native library ([braas-hpc-renderengine](https://github.com/It4innovations/braas-hpc-renderengine)); it runs on Windows with an NVIDIA GPU and the OpenGL backend of Blender.
+  - [BRaaS-HPC-RenderEngine](https://github.com/It4innovations/braas-hpc-renderengine-addon) (needed to see the image): the **BRaaS-HPC** render engine for the viewport. Its **Server** panel **Port** is also the port of the interactive server. The release zip of the RenderEngine contains the native library ([braas-hpc-renderengine](https://github.com/It4innovations/braas-hpc-renderengine)) (one zip per platform: Windows x64, Linux x64, macOS arm64; every GPU backend of Blender: OpenGL, Vulkan, Metal).
   - [BRaaS-HPC PYNARI Composer](https://github.com/It4innovations/braas-hpc-pynari-composer-addon) (for **pynari**) and [BRaaS-HPC HayStack Composer](https://github.com/It4innovations/braas-hpc-haystack-composer-addon) (for **HayStack**).
 - **SSH**: the **SSH Library** of the BRaaS-HPC cluster preset is used: **System** (OpenSSH, `ssh` in `PATH`), **Paramiko** or **AsyncSSH** (see [Ports and SSH Tunnel](#ports-and-ssh-tunnel)).
 
@@ -83,12 +83,12 @@ The server scripts that are implemented (`scripts/<cluster>/interactive/run_<typ
 
 ### Step 1: Download the Add-on
 
-Download `braas-hpc-interactive-v5.2.0.zip` from https://github.com/It4innovations/braas-hpc-interactive/releases. It contains the folder `braas_hpc_interactive/`.
+Download `braas-hpc-interactive-v5.2.1.zip` from https://github.com/It4innovations/braas-hpc-interactive/releases. It contains the folder `braas_hpc_interactive/`.
 
 ### Step 2: Install in Blender
 1. Install and enable BRaaS-HPC first, and set up its cluster presets.
 2. Open **Edit > Preferences > Add-ons**.
-3. Choose **Install from Disk...** in the drop-down menu (**˅**) in the top-right corner, and select `braas-hpc-interactive-v5.2.0.zip`.
+3. Choose **Install from Disk...** in the drop-down menu (**˅**) in the top-right corner, and select `braas-hpc-interactive-v5.2.1.zip`.
 4. Enable **BRaaS-HPC-Interactive**. Enable **BRaaS-HPC-RenderEngine** as well.
 
 ### Step 3: Install the Scripts on the Clusters
