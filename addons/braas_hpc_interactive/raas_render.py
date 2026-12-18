@@ -2,7 +2,7 @@
 #
 #  This program is free software; you can redistribute it and/or
 #  modify it under the terms of the GNU General Public License
-#  as published by the Free Software Foundation; either version 2
+#  as published by the Free Software Foundation; either version 3
 #  of the License, or (at your option) any later version.
 #
 #  This program is distributed in the hope that it will be useful,
@@ -11,8 +11,7 @@
 #  GNU General Public License for more details.
 #
 #  You should have received a copy of the GNU General Public License
-#  along with this program; if not, write to the Free Software Foundation,
-#  Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
+#  along with this program.  If not, see <https://www.gnu.org/licenses/>.
 #
 # ##### END GPL LICENSE BLOCK #####
 
@@ -25,6 +24,10 @@ import os
 from pathlib import Path, PurePath
 import typing
 import asyncio
+import atexit
+import contextlib
+import shutil
+import textwrap
 
 ################################
 import time
@@ -50,12 +53,107 @@ log = logging.getLogger(__name__)
 #     bl_label = "BRaaS-HPC-Interactive"
 #     bl_options = {'DEFAULT_CLOSED'}
 
+# Settings of the scene's new job that are replaced by those of the selected
+# job while a command runs in it (see _job_cluster_scope)
+_JOB_SCOPE_KEYS = ('cluster_type', 'job_type', 'job_allocation', 'job_partition', 'job_remote_dir')
+
+# AsyncSSH with a one-time code at login (2FA, one-time passcode): the open
+# BRaaS-HPC AsyncSSH connection belongs to the BRaaS-HPC event loop, which runs
+# only while a BRaaS-HPC operation runs (driven by a UI timer) and is replaced
+# when a file is loaded, so a port forwarding on it would stall between
+# operations; a second connection would need a new code.
+_ASYNCSSH_2FA_REASON = ("Interactive sessions with AsyncSSH are not possible on clusters that need a one-time code "
+                        "at login (2FA, one-time passcode): select 'Paramiko' as SSH library of the cluster preset "
+                        "(it uses the open BRaaS-HPC connection).")
+
+# The system ssh in batch mode (2FA) could not log in
+_SYSTEM_SSH_2FA_HINT = ("the cluster needs a one-time code at login (2FA, one-time passcode), which the system ssh "
+                        "cannot ask for: select 'Paramiko' as SSH library of the cluster preset (it uses the open "
+                        "BRaaS-HPC connection), or open a shared OpenSSH connection first (ControlMaster, not "
+                        "available in Windows OpenSSH).")
+
+
+class _Proxy:
+    """Attribute proxy: ``overrides`` first, then the wrapped object
+    (attributes are set on the wrapped object)."""
+
+    def __init__(self, wrapped, overrides):
+        object.__setattr__(self, '_wrapped', wrapped)
+        object.__setattr__(self, '_overrides', overrides)
+
+    def __getattr__(self, name):
+        overrides = object.__getattribute__(self, '_overrides')
+        if name in overrides:
+            return overrides[name]
+        return getattr(object.__getattribute__(self, '_wrapped'), name)
+
+    def __setattr__(self, name, value):
+        setattr(object.__getattribute__(self, '_wrapped'), name, value)
+
+
+@contextlib.contextmanager
+def _job_cluster_scope(context, job):
+    """Use the cluster of the selected job (not the scene's current preset)
+    while running a command in it.
+
+    Yields (cluster preset, job context). The job context is a proxy of
+    ``context`` whose ``scene.raas_blender_job_info_new`` has the cluster,
+    job type, allocation, partition and remote directory of the job (saved
+    with it, else from the preset); it is passed to the BRaaS-HPC functions
+    (server, scheduler, remote paths, file transfer). The scene's
+    ``raas_cluster_presets_index`` (used by BRaaS-HPC for the credentials of
+    file transfers) is switched to the job's preset and restored afterwards;
+    the scene's new-job settings are not touched (changing their cluster
+    would clear the job list). Raises an exception if the job's cluster has
+    no enabled preset.
+    """
+    scene = context.scene
+    prefs = braas_hpc.raas_pref.preferences()
+
+    saved_index = scene.raas_cluster_presets_index
+    index = raas_config.find_job_preset_index(
+        prefs.cluster_presets, job['cluster_type'], job.get('job_allocation'), job.get('job_partition'), saved_index)
+    preset = prefs.cluster_presets[index]
+
+    # what update_job_info_preset() would set for the preset, then the job's saved values
+    job_info = {
+        'cluster_type': preset.cluster_name,
+        'job_type': preset.job_type,
+        'job_allocation': preset.allocation_name,
+        'job_partition': preset.partition_name,
+        'job_remote_dir': preset.working_dir,
+    }
+    if job.get('saved'):
+        job_info.update({key: job[key] for key in _JOB_SCOPE_KEYS if job.get(key)})
+
+    job_scene = _Proxy(scene, {
+        'raas_blender_job_info_new': _Proxy(scene.raas_blender_job_info_new, job_info),
+        'raas_cluster_presets_index': index,
+    })
+    job_context = _Proxy(context, {'scene': job_scene})
+
+    try:
+        if index != saved_index:
+            print("[BRaaS-HPC-Interactive] Using the cluster preset %d (%s) of the selected job" % (index, job['cluster_type']))
+            scene.raas_cluster_presets_index = index
+        yield preset, job_context
+    finally:
+        if scene.raas_cluster_presets_index != saved_index:
+            scene.raas_cluster_presets_index = saved_index
+
+
+def _report_error(operator, context, message):
+    operator.report({'ERROR'}, message)
+    context.window_manager.raas_status = "ERROR"
+    context.window_manager.raas_status_txt = "There is an error! Check Info Editor!"
+
+
 ##################################################################################
 class RAASINTERACTIVE_OT_run_interactive_command(
                         braas_hpc.async_loop.AsyncModalOperatorMixin,
                         braas_hpc.raas_render.AuthenticatedRaasOperatorMixin,                         
                         Operator):
-    """run_interactive_command"""
+    """Start the interactive server in the selected job and forward its port"""
     bl_idname = 'raas_interactive.run_interactive_command'
     bl_label = 'Run Interactive Command'
 
@@ -63,212 +161,216 @@ class RAASINTERACTIVE_OT_run_interactive_command(
 
     async def async_execute(self, context):  
         try:
-            #update_job_info_preset(context)
-
             if not await self.authenticate(context):
                 self.quit()
                 return
-            
-            ##################################################
-            # TODO:
-            # try:
-            #     bpy.ops.pynari_composer.generate_code_tree()
-            # except:
-            #     pass
-            ##################################################
-
-            prefs = braas_hpc.raas_pref.preferences()
 
             idx = context.scene.raas_list_jobs_index
 
             if idx == -1:
-                self.report({'ERROR'}, 'No job selected.')
-                context.window_manager.raas_status = "ERROR"
-                context.window_manager.raas_status_txt = "There is an error! Check Info Editor!"
-
+                _report_error(self, context, 'No job selected.')
                 self.quit()
                 return
 
             item = context.scene.raas_list_jobs[idx]
+            functions = context.scene.raas_config_functions
 
-            raas_interactive_type = context.scene.raas_interactive_type
+            # Everything below uses the settings saved with the selected job
+            # (cluster, job type, interactive type), not the scene's current ones.
+            job = raas_config.selected_job_info(context)
+            raas_interactive_type = job['raas_interactive_type']
+            cyclesphi_type = job['raas_interactive_cyclesphi_type']
+            cyclesphi_file = job['raas_interactive_cyclesphi_file'] or ''
 
-            ##########################Download#####################################
-            fileTransfer = await braas_hpc.raas_connection.start_transfer_files(context, item.Id, self.token)
-                
-            remote_storage_interactive = braas_hpc.raas_connection.convert_path_to_linux(item.Name) + '/interactive'
-            local_storage_interactive = braas_hpc.raas_connection.get_job_local_storage(item.Name)
+            reason = functions.call_check_interactive_support(job['cluster_type'], job['job_type'], raas_interactive_type)
+            if reason:
+                _report_error(self, context, reason)
+                self.quit()
+                return
 
-            await braas_hpc.raas_connection.transfer_files_from_cluster(context, fileTransfer, remote_storage_interactive, str(local_storage_interactive), item.Id, self.token)            
-            ###############################################################
+            session = context.scene.raas_interactive_session
+            session.close_all()
 
-            # command_file_name = 'command.sh'
-            if raas_interactive_type == 'PYNARI':
-                command_file_name = 'command.py'                
+            with _job_cluster_scope(context, job) as (preset, jctx):
+                # jctx: the context with the cluster settings of the job (for BRaaS-HPC)
+                if preset.raas_ssh_library == 'ASYNCSSH' and braas_hpc.raas_connection._preset_credentials(preset)[5]:
+                    raise Exception(_ASYNCSSH_2FA_REASON)
 
-                remote_storage_interactive = str(braas_hpc.raas_connection.convert_path_to_linux(item.Name))
-                local_storage_interactive = braas_hpc.raas_connection.get_job_local_storage(item.Name) / 'interactive'
+                ##########################Download#####################################
+                fileTransfer = await braas_hpc.raas_connection.start_transfer_files(jctx, item.Id, self.token)
 
-                #local_storage_interactive = str(raas_connection.get_job_local_storage_interactive(blender_job_info_new.job_name))
-                text_content = context.scene.raas_interactive_command.as_string()
+                remote_storage_interactive = braas_hpc.raas_connection.convert_path_to_linux(item.Name) + '/interactive'
+                local_storage_interactive = braas_hpc.raas_connection.get_job_local_storage(item.Name)
 
-                self.report({'INFO'}, f'Writing command \"{context.scene.raas_interactive_command.name}\" to \"{local_storage_interactive}/{command_file_name}\".')
-                
-                # Write to file
-                file_path = str(local_storage_interactive / command_file_name)  # or your desired path
-                with open(file_path, 'w') as f:
-                    f.write(text_content)
+                await braas_hpc.raas_connection.transfer_files_from_cluster(jctx, fileTransfer, remote_storage_interactive, str(local_storage_interactive), item.Id, self.token)
+                ###############################################################
 
-                #remote_storage_interactive = raas_connection.convert_path_to_linux(raas_connection.get_job_remote_storage_interactive(blender_job_info_new.job_name))
+                cyclesphi_remote = raas_interactive_type == 'CYCLESPHI' and cyclesphi_type in ('XML_REMOTE', 'BLEND_REMOTE')
 
-                # submitted_job_info_ext_new = context.scene.raas_submitted_job_info_ext_new
+                # pynari: the generated Python script is run as command.py;
+                # HayStack: the generated command line is run as command.sh
+                if raas_interactive_type in ('PYNARI', 'HAYSTACK'):
+                    command_file_name = 'command.py' if raas_interactive_type == 'PYNARI' else 'command.sh'
 
-                # fileTransfer = await braas_hpc.raas_connection.start_transfer_files(context, submitted_job_info_ext_new.Id, self.token)
-                await braas_hpc.raas_connection.transfer_files_to_cluster(context, fileTransfer, str(local_storage_interactive), remote_storage_interactive, item.Id, self.token)
-                await braas_hpc.raas_connection.end_transfer_files(context, fileTransfer, item.Id, self.token)
+                    if context.scene.raas_interactive_command is None:
+                        raise Exception('Select the text block with the interactive command (generated by the composer).')
 
-            elif raas_interactive_type == 'CYCLESPHI' and (context.scene.raas_interactive_cyclesphi_type == 'XML_REMOTE' or context.scene.raas_interactive_cyclesphi_type == 'BLEND_REMOTE'):
-                remote_storage_interactive = str(braas_hpc.raas_connection.convert_path_to_linux(item.Name))
-                local_storage_interactive = braas_hpc.raas_connection.get_job_local_storage(item.Name) / 'interactive'
+                    remote_storage_interactive = str(braas_hpc.raas_connection.convert_path_to_linux(item.Name))
+                    local_storage_interactive = braas_hpc.raas_connection.get_job_local_storage(item.Name) / 'interactive'
 
-                # Write to file
-                file_path_interactive = str(local_storage_interactive / 'blendfile')  # or your desired path
-                with open(file_path_interactive, 'w') as f:
-                    f.write(f'{context.scene.raas_interactive_cyclesphi_file}')
+                    # LF line endings on the cluster (bash fails on CR, e.g. text pasted from Windows)
+                    text_content = context.scene.raas_interactive_command.as_string().replace('\r\n', '\n').replace('\r', '\n')
 
-                await braas_hpc.raas_connection.transfer_files_to_cluster(context, fileTransfer, str(local_storage_interactive), remote_storage_interactive, item.Id, self.token)
-                await braas_hpc.raas_connection.end_transfer_files(context, fileTransfer, item.Id, self.token)
+                    self.report({'INFO'}, f'Writing command \"{context.scene.raas_interactive_command.name}\" to \"{local_storage_interactive}/{command_file_name}\".')
 
-            else:
-                await braas_hpc.raas_connection.end_transfer_files(context, fileTransfer, item.Id, self.token)
+                    # Write to file
+                    file_path = str(local_storage_interactive / command_file_name)
+                    with open(file_path, 'w', encoding='utf-8', newline='\n') as f:
+                        f.write(text_content.rstrip() + '\n')
 
-            #prefs = raas_pref.preferences()
-            preset = prefs.cluster_presets[context.scene.raas_cluster_presets_index]
-           
-            # serverHostname = raas_config.GetDAServer(context)
-            serverHostname = context.scene.raas_config_functions.call_get_da_server(context)       
-            
-            #cmd = raas_jobs.CmdCreateJob(context)
-            #cmd = f'{raas_config.GetDAInteractiveScript(context)} {remote_storage_interactive}/{command_file_name} > {remote_storage_interactive}/command.log 2> {remote_storage_interactive}/command.err &'
+                    await braas_hpc.raas_connection.transfer_files_to_cluster(jctx, fileTransfer, str(local_storage_interactive), remote_storage_interactive, item.Id, self.token)
+                    await braas_hpc.raas_connection.end_transfer_files(jctx, fileTransfer, item.Id, self.token)
 
-            cmd, node, jobid, server_port = raas_jobs.CmdCreateJob(context)
+                elif cyclesphi_remote:
+                    remote_storage_interactive = str(braas_hpc.raas_connection.convert_path_to_linux(item.Name))
+                    local_storage_interactive = braas_hpc.raas_connection.get_job_local_storage(item.Name) / 'interactive'
 
-            if raas_interactive_type == 'CYCLESPHI' and (context.scene.raas_interactive_cyclesphi_type == 'XML_REMOTE' or context.scene.raas_interactive_cyclesphi_type == 'BLEND_REMOTE'):
-                cmd = f'{cmd} {context.scene.raas_interactive_cyclesphi_file}'
+                    # Write to file
+                    file_path_interactive = str(local_storage_interactive / 'blendfile')
+                    with open(file_path_interactive, 'w', encoding='utf-8', newline='\n') as f:
+                        f.write(f'{cyclesphi_file}')
 
-            #await raas_connection.ssh_command_jump(server, node, cmd, preset)
-            # prefs = raas_pref.preferences()
-            # preset = prefs.cluster_presets[context.scene.raas_cluster_presets_index]
+                    await braas_hpc.raas_connection.transfer_files_to_cluster(jctx, fileTransfer, str(local_storage_interactive), remote_storage_interactive, item.Id, self.token)
+                    await braas_hpc.raas_connection.end_transfer_files(jctx, fileTransfer, item.Id, self.token)
 
-            #serverHostname = raas_config.GetDAServer(context) 
-            
-            # username = preset.raas_da_username
-            key_file = preset.raas_private_key_path
-            key_password = preset.raas_private_key_password
-            password = preset.raas_da_password if preset.raas_da_use_password else None
-            ssh_library = preset.raas_ssh_library
-            
+                else:
+                    await braas_hpc.raas_connection.end_transfer_files(jctx, fileTransfer, item.Id, self.token)
+
+                # Login node of the job's cluster
+                serverHostname = functions.call_get_da_server(jctx)
+
+                cmd, node, jobid, server_port = raas_jobs.CmdCreateJob(jctx)
+
+                if not cmd or not node:
+                    raise Exception('No command / node for the selected job on %s.' % job['cluster_type'])
+
+                if cyclesphi_remote:
+                    # the remote file name is passed as one (quoted) argument
+                    cmd = cmd + ' ' + braas_hpc.raas_connection.shell_quote_path(cyclesphi_file)
+
+                # Credentials of the job's cluster preset, with the BRaaS-HPC rules:
+                # clusters with a forced one-time code (JUPITER TOTP) or a one-time
+                # passcode as password (Polaris/Aurora MobilePASS+) count as 2FA.
+                (username, key_file, preset_key_password, preset_password,
+                 use_password, use_2fa) = braas_hpc.raas_connection._preset_credentials(preset)
+                # Secrets are kept in memory only; fall back to those entered in the
+                # BRaaS-HPC password dialog for this server.
+                password, key_password = braas_hpc.raas_connection.session_secrets(
+                    serverHostname, preset_password, preset_key_password)
+                if not use_password:
+                    password = None
+                ssh_library = preset.raas_ssh_library
+
+                # With 2FA every new login needs a new code, so the tunnel never
+                # opens a second login:
+                # - Paramiko runs the command and the forwarding over the open
+                #   BRaaS-HPC connection;
+                # - AsyncSSH is refused (see _ASYNCSSH_2FA_REASON);
+                # - the system ssh runs in batch mode and fails at once (it cannot
+                #   ask for the code), unless a shared OpenSSH connection is open.
+                login_client = None
+                extra_ssh_opts = None
+                if use_2fa:
+                    if ssh_library == 'ASYNCSSH':
+                        raise Exception(_ASYNCSSH_2FA_REASON)
+                    elif ssh_library == 'PARAMIKO':
+                        raas_session = context.scene.raas_session
+                        if not raas_session.is_alive(serverHostname, 'PARAMIKO'):
+                            raise Exception('No open SSH connection to %s: the login needs a one-time code, '
+                                            'log in with BRaaS-HPC first (e.g. refresh the job list) and repeat.' % serverHostname)
+                        login_client = raas_session.paramiko_get_ssh(serverHostname)
+                    else:
+                        extra_ssh_opts = braas_hpc.raas_connection._system_ssh_options(True)
+
+                proxy_jump = functions.call_get_da_support_ssh_proxy_jump(jctx)
+
             # When proxy jump is enabled:
             # - serverHostname is the jump/frontend host
-            # - node is the destination compute node
+            # - node is the destination compute node, the server port is forwarded
+            #   to its localhost
             # When proxy jump is disabled:
-            # - serverHostname is the direct destination
-            jump_host = serverHostname
-            destination = node
-
-            #create_ssh_command_jump(self, key_file, key_password, password, jump_host, destination, node, local_port, remote_port, command, ssh_library, auto_restart)
+            # - serverHostname is the direct destination (the command starts the
+            #   server with srun on Slurm, with ssh <node> on PBS), the port is
+            #   forwarded to the compute node
             local_port = server_port
             remote_port = server_port
 
-            # if hasattr(context.scene, "braas_hpc_renderengine"):
-            #     server_settings = context.scene.braas_hpc_renderengine.server_settings
-            #     local_port = server_settings.braas_hpc_renderengine_port                
-            #     remote_port = server_settings.braas_hpc_renderengine_port
+            # Wait a moment for a previous session to release the local port
+            for _attempt in range(8):
+                if not session.is_local_port_in_use(local_port):
+                    break
+                await asyncio.sleep(0.25)
+            else:
+                raise Exception(f'Local port {local_port} is already in use (another interactive session or program): '
+                                f'close it or change the server port (BRaaS-HPC RenderEngine).')
 
-            #TODO: MJ !!!
-            if context.scene.raas_config_functions.call_get_da_support_ssh_proxy_jump(context):
-                context.scene.raas_interactive_session.create_ssh_command_jump(
-                    key_file, key_password, password, jump_host, destination, 
-                    "localhost", local_port, remote_port, cmd, ssh_library, auto_restart=False
+            if proxy_jump:
+                session.create_ssh_command_jump(
+                    key_file, key_password, password, serverHostname, node,
+                    "localhost", local_port, remote_port, cmd, ssh_library, auto_restart=False,
+                    username=username, login_client=login_client, extra_ssh_opts=extra_ssh_opts
                 )
             else:
-                context.scene.raas_interactive_session.create_ssh_command(
-                    key_file, key_password, password, serverHostname, 
-                    "localhost", local_port, remote_port, cmd, ssh_library, auto_restart=False
+                session.create_ssh_command(
+                    key_file, key_password, password, serverHostname,
+                    node, local_port, remote_port, cmd, ssh_library, auto_restart=False,
+                    username=username, login_client=login_client, extra_ssh_opts=extra_ssh_opts
                 )
 
-            # Wait 3 seconds after creating SSH command
-            #await asyncio.sleep(10)
-            max_attempts = 10
-            for attempt in range(max_attempts):
-                ssh_command_running = False
-
-                if context.scene.raas_interactive_session.ssh_command_jump_proc and context.scene.raas_interactive_session.ssh_command_jump_proc.is_running():
-                    ssh_command_running = True
-
-                elif context.scene.raas_interactive_session.ssh_command_proc and context.scene.raas_interactive_session.ssh_command_proc.is_running():
-                    ssh_command_running = True
-
-                if ssh_command_running:
-                    break
-
-                await asyncio.sleep(1)
-
-            # item = context.scene.raas_submitted_job_info_ext_new
-            # asyncio.gather(ListSchedulerJobsForCurrentUser(context, self.token))
-            
-            # await asyncio.gather(SubmitJob(context, self.token))
-            
-            # await ListSchedulerJobsForCurrentUser(context, self.token)
-            # 
-            self.report({'INFO'}, f'Command submitted to interactive session on node {node}.')
+            # Report success only when the command runs and the port is forwarded
+            ok, reason = await session.wait_until_running(local_port)
+            if not ok:
+                if extra_ssh_opts:
+                    _report_error(self, context,
+                                  f'The interactive server on node {node} did not start: {reason}: '
+                                  f'{_SYSTEM_SSH_2FA_HINT}')
+                else:
+                    _report_error(self, context,
+                                  f'The interactive server on node {node} did not start: {reason} '
+                                  f'(see interactive/command.log of the job on the cluster).')
+            else:
+                self.report({'INFO'}, f'Interactive server running on node {node} (localhost:{local_port}).')
 
         except Exception as e:
             import traceback
             traceback.print_exc()
 
-            self.report({'ERROR'}, "Problem with run interactive command: %s: %s" % (e.__class__, e))
-            context.window_manager.raas_status = "ERROR"
-            context.window_manager.raas_status_txt = "There is an error! Check Info Editor!"
+            _report_error(self, context, "Problem with run interactive command: %s: %s" % (e.__class__, e))
 
         self.quit()     
 
-class RAASINTERACTIVE_OT_stop_interactive_command(
-                        braas_hpc.async_loop.AsyncModalOperatorMixin,
-                        braas_hpc.raas_render.AuthenticatedRaasOperatorMixin,                         
-                        Operator):
-    """stop_interactive_command"""
+class RAASINTERACTIVE_OT_stop_interactive_command(Operator):
+    """Stop the interactive server command and the port forwarding"""
     bl_idname = 'raas_interactive.stop_interactive_command'
     bl_label = 'Stop Interactive Command'
 
-    #stop_upon_exception = True
     log = logging.getLogger('%s.RAAS_OT_stop_interactive_command' % __name__)
 
-    async def async_execute(self, context):
-
-        if not await self.authenticate(context):
-            self.quit()
-            return
-
+    def execute(self, context):
+        # No job or cluster preset is needed: the session may have been started
+        # before another .blend file was loaded.
         try:
-            #TODO: MJ !!!
-            if context.scene.raas_config_functions.call_get_da_support_ssh_proxy_jump(context):
-                context.scene.raas_interactive_session.close_ssh_command_jump() 
-            else:
-                context.scene.raas_interactive_session.close_ssh_command()
-
+            session = getattr(bpy.types.Scene, 'raas_interactive_session', None) or _session
+            if session is not None:
+                session.close_all()
         except Exception as e:
-            #print('Problem with downloading files:')
-            #print(e)
             import traceback
             traceback.print_exc()
 
-            self.report({'ERROR'}, "Problem with closing process for ssh command: %s: %s" % (e.__class__, e))
-            context.window_manager.raas_status = "ERROR"
-            context.window_manager.raas_status_txt = "There is an error! Check Info Editor!"
+            _report_error(self, context, "Problem with closing process for ssh command: %s: %s" % (e.__class__, e))
+            return {'CANCELLED'}
 
-
-        self.quit()
+        return {'FINISHED'}
 
 
 class RAASINTERACTIVE_OT_submit_job(
@@ -315,12 +417,26 @@ class RAASINTERACTIVE_OT_submit_job(
                 self.quit()
                 return
 
+            # Do not submit a job whose interactive server cannot be started
+            # (PBS cluster, placeholder server script): it would only wait
+            # until its walltime ends.
+            reason = context.scene.raas_config_functions.call_check_interactive_support(
+                context.scene.raas_blender_job_info_new.cluster_type,
+                context.scene.raas_blender_job_info_new.job_type,
+                raas_interactive_type)
+            if reason:
+                _report_error(self, context, 'Interactive job not submitted: ' + reason)
+                self.quit()
+                return
+
             # Check or create a project name (task)
             if context.scene.raas_blender_job_info_new.job_project is None or \
                 len(context.scene.raas_blender_job_info_new.job_project) == 0:
                 context.scene.raas_blender_job_info_new.job_project = Path(context.blend_data.filepath).stem
 
-            context.scene.raas_blender_job_info_new.job_project = context.scene.raas_blender_job_info_new.job_project.replace(" ","_").replace("\\","_").replace("/","_").replace("'","_").replace('"','_')
+            # the project name is used in remote paths and scheduler arguments
+            context.scene.raas_blender_job_info_new.job_project = braas_hpc.raas_render.sanitize_project_name(
+                context.scene.raas_blender_job_info_new.job_project)
 
             # Name directories
             from datetime import datetime
@@ -342,8 +458,8 @@ class RAASINTERACTIVE_OT_submit_job(
                     filepath = await braas_hpc.raas_render.submit_job_save_blendfile(context, outdir_in)
                     context.scene.raas_blender_job_info_new.blendfile = filepath.name
 
-                else: #OTHER
-                    filepath = Path(raas_connection.get_blendfile_fullpath(context)).with_suffix('.blend')        
+                else: # OTHER or BLEND
+                    filepath = Path(braas_hpc.raas_connection.get_blendfile_fullpath(context)).with_suffix('.blend')
 
                 if context.scene.raas_blender_job_info_new.file_type == 'DEFAULT':
                     # BAT-pack the files to the destination directory.
@@ -352,17 +468,19 @@ class RAASINTERACTIVE_OT_submit_job(
                     # remove files
                     self.log.info("Removing temporary file %s", filepath)
                     filepath.unlink()                
-                else:                  
-
-                    from distutils.dir_util import copy_tree
-                    copy_tree(bpy.path.abspath(context.scene.raas_blender_job_info_new.blendfile_dir), str(outdir_in))                   
+                elif context.scene.raas_blender_job_info_new.file_type == 'BLEND':
+                    # a single .blend file
+                    shutil.copy2(str(filepath), str(outdir_in / filepath.name))
+                else:
+                    # OTHER: the whole directory with the dependencies
+                    shutil.copytree(bpy.path.abspath(context.scene.raas_blender_job_info_new.blendfile_dir), str(outdir_in), dirs_exist_ok=True)
 
                 outdir_interactive = Path(prefs.raas_job_storage_path) / unique_dir / 'interactive'
                 outdir_interactive.mkdir(parents=True)
 
                 # Write to file
                 file_path_interactive = str(outdir_interactive / 'blendfile')  # or your desired path
-                with open(file_path_interactive, 'w') as f:
+                with open(file_path_interactive, 'w', encoding='utf-8', newline='\n') as f:
                     f.write(f'in/{filepath.name}') # TODO: context.scene.raas_blender_job_info_new.file_type != 'DEFAULT'
 
 
@@ -378,7 +496,8 @@ class RAASINTERACTIVE_OT_submit_job(
                 'job_walltime': job_info.job_walltime,
                 'job_walltime_pre': job_info.job_walltime_pre,
                 'job_walltime_post': job_info.job_walltime_post,
-                'max_jobs': job_info.max_jobs,
+                'chunk_size': job_info.chunk_size,
+                'max_jobs': braas_hpc.raas_jobs.compute_jobs_from_chunk_size(job_info.frame_start, job_info.frame_end, job_info.chunk_size),
                 'job_arrays': job_info.job_arrays,
                 'job_type': job_info.job_type,
                 'job_remote_dir': job_info.job_remote_dir,
@@ -402,7 +521,8 @@ class RAASINTERACTIVE_OT_submit_job(
             outdir_job.mkdir(parents=True, exist_ok=True)
             job_info_path = outdir_job / 'job.info'
             
-            with open(job_info_path, 'w') as f:
+            # ASCII JSON (ensure_ascii), LF: also read by BRaaS-HPC (refresh of the job list)
+            with open(job_info_path, 'w', encoding='utf-8', newline='\n') as f:
                 json.dump(job_info_dict, f, indent=4)
 
             ######################                     
@@ -438,11 +558,9 @@ class RAASINTERACTIVE_OT_submit_job(
             await braas_hpc.raas_connection.transfer_files_to_cluster(context, fileTransfer, local_storage_in, remote_storage_in, submitted_job_info_ext_new.Id, self.token)
             await braas_hpc.raas_connection.end_transfer_files(context, fileTransfer, submitted_job_info_ext_new.Id, self.token)
 
-            item = context.scene.raas_submitted_job_info_ext_new
-            asyncio.gather(braas_hpc.raas_render.ListSchedulerJobsForCurrentUser(context, self.token))
-            
-            await asyncio.gather(braas_hpc.raas_render.SubmitJob(context, self.token))
-            
+            # Submit the job, then refresh the job list.
+            await braas_hpc.raas_render.SubmitJob(context, self.token)
+
             await braas_hpc.raas_render.ListSchedulerJobsForCurrentUser(context, self.token)
 
             self.report({'INFO'}, 'Please refresh the list of tasks.')
@@ -456,6 +574,27 @@ class RAASINTERACTIVE_OT_submit_job(
             context.window_manager.raas_status_txt = "There is an error! Check Info Editor!"
 
         self.quit()
+
+def _draw_wrapped(layout, text, icon='ERROR', width=60):
+    """Draw a long message as several labels."""
+    for i, line in enumerate(textwrap.wrap(text, width) or ['']):
+        layout.label(text=line, icon=icon if i == 0 else 'BLANK1')
+
+
+def _new_job_support_reason(context):
+    """Reason why an interactive job of the scene's current settings (cluster
+    preset, interactive type) cannot be used, or None."""
+    try:
+        prefs = braas_hpc.raas_pref.preferences()
+        index = context.scene.raas_cluster_presets_index
+        if index < 0 or index >= len(prefs.cluster_presets):
+            return None
+        preset = prefs.cluster_presets[index]
+        return context.scene.raas_config_functions.call_check_interactive_support(
+            preset.cluster_name, preset.job_type, context.scene.raas_interactive_type)
+    except Exception:
+        return None
+
 
 class RAASINTERACTIVE_PT_ListJobs(braas_hpc.raas_render.RaasButtonsPanel, Panel):
     bl_label = "BRaaS-HPC Interactive"
@@ -472,8 +611,8 @@ class RAASINTERACTIVE_PT_ListJobs(braas_hpc.raas_render.RaasButtonsPanel, Panel)
         box = layout.box()
 
         ###########################################        
-        raas_interactive_type = None
-        # Try to read blender_job_info_json
+        # Settings saved with the selected job (interactive jobs only)
+        job = None
         try:
             idx = context.scene.raas_list_jobs_index
 
@@ -483,27 +622,17 @@ class RAASINTERACTIVE_PT_ListJobs(braas_hpc.raas_render.RaasButtonsPanel, Panel)
             item = context.scene.raas_list_jobs[idx]
 
             if 'raas_interactive_type' in item.blender_job_info_json:
-                import json
-                blender_job_info = json.loads(item.blender_job_info_json)
+                job = raas_config.selected_job_info(context, quiet=True)
+                if not job.get('raas_interactive_type'):
+                    job = None
 
-                raas_interactive_type = blender_job_info['raas_interactive_type']
-
-        except:
-            pass
+        except Exception:
+            job = None
 
         ###########################################
 
-        ssh_command_running = False
-
-        if context.scene.raas_interactive_session.ssh_command_jump_proc and context.scene.raas_interactive_session.ssh_command_jump_proc.is_running():
-            ssh_command_running = True
-
-        elif context.scene.raas_interactive_session.ssh_command_proc and context.scene.raas_interactive_session.ssh_command_proc.is_running():
-            ssh_command_running = True
-
-        # show_raas_interactive_command = (context.scene.raas_interactive_session.ssh_command_proc is None) and (context.scene.raas_interactive_session.ssh_command_jump_proc is None or not context.scene.raas_interactive_session.ssh_command_jump_proc.is_running())
-        # else:
-        #     show_raas_interactive_command = context.scene.raas_interactive_session.ssh_command_proc is None or not context.scene.raas_interactive_session.ssh_command_proc.is_running()
+        session = getattr(bpy.types.Scene, 'raas_interactive_session', None)
+        ssh_command_running = bool(session is not None and session.is_running())
 
         ###########################################
 
@@ -516,40 +645,62 @@ class RAASINTERACTIVE_PT_ListJobs(braas_hpc.raas_render.RaasButtonsPanel, Panel)
                 if context.scene.raas_interactive_cyclesphi_type != 'BLEND_CURRENT':
                     col.prop(context.scene, "raas_interactive_cyclesphi_file")
 
-            col.operator(RAASINTERACTIVE_OT_submit_job.bl_idname, text='Submit Interactive Job')
+            reason = _new_job_support_reason(context)
+            if reason:
+                _draw_wrapped(col, reason)
 
-        # if context.scene.raas_config_functions.call_get_da_support_ssh_proxy_jump(context):
-        #     show_raas_interactive_command = context.scene.raas_interactive_session.ssh_command_jump_proc is None or not context.scene.raas_interactive_session.ssh_command_jump_proc.is_running()
-        # else:
-        #     show_raas_interactive_command = context.scene.raas_interactive_session.ssh_command_proc is None or not context.scene.raas_interactive_session.ssh_command_proc.is_running()
+            row = col.row()
+            row.enabled = reason is None
+            row.operator(RAASINTERACTIVE_OT_submit_job.bl_idname, text='Submit Interactive Job')
 
-        if raas_interactive_type and not ssh_command_running:
+        if job and not ssh_command_running:
             col = box.column()
 
-            if context.scene.raas_interactive_type == 'PYNARI':
+            # The type of the selected job decides what is started
+            if job['raas_interactive_type'] in ('PYNARI', 'HAYSTACK'):
                 col.prop(context.scene, "raas_interactive_command")
 
-            col.operator(RAASINTERACTIVE_OT_run_interactive_command.bl_idname, text='Run Interactive Command')
+            reason = None
+            try:
+                reason = context.scene.raas_config_functions.call_check_interactive_support(
+                    job['cluster_type'], job['job_type'], job['raas_interactive_type'])
+            except Exception:
+                pass
+            if reason:
+                _draw_wrapped(col, reason)
+
+            row = col.row()
+            row.enabled = reason is None
+            row.operator(RAASINTERACTIVE_OT_run_interactive_command.bl_idname, text='Run Interactive Command')
         
-        if raas_interactive_type and ssh_command_running:
-            row = box.row()
-            row.operator(RAASINTERACTIVE_OT_stop_interactive_command.bl_idname, text='Stop Interactive Command')
+        if ssh_command_running:
+            # Shown whatever job is selected (also after loading another .blend file)
+            col = box.column()
+            col.label(text='Interactive server: node %s, localhost:%s' % (session.node, session.local_port), icon='LINKED')
+            col.operator(RAASINTERACTIVE_OT_stop_interactive_command.bl_idname, text='Stop Interactive Command')
 
 
 ######################CLEANUP###########################  
-@bpy.app.handlers.persistent
+# The interactive session of this Blender instance (also stored as
+# bpy.types.Scene.raas_interactive_session). Kept here so that it can be
+# closed at exit without accessing Blender data.
+_session = None
+
+
 def cleanup_on_exit(dummy=None, *args):
-    """Cleanup SSH connections and tunnels when Blender exits"""
+    """Stop the interactive server command and its tunnel.
+
+    Called when Blender exits (atexit) and when the add-on is disabled. Loading
+    another .blend file keeps the session running on purpose: it holds no
+    Blender data and is stopped with "Stop Interactive Command" (shown in the
+    panel whatever file is loaded).
+    """
     try:
-        if hasattr(bpy.context.scene, 'raas_interactive_session'):
-            session = bpy.context.scene.raas_interactive_session
-            if session:
-                print("[cleanup_on_exit] Closing SSH connections (interactive)...")
-                session.close_ssh_tunnel()
-                session.close_ssh_command()
-                session.close_ssh_command_jump()
-                # session.paramiko_close()
-                print("[cleanup_on_exit] SSH connections closed successfully (interactive)")                
+        session = _session
+        if session is not None:
+            print("[cleanup_on_exit] Closing SSH connections (interactive)...")
+            session.close_all()
+            print("[cleanup_on_exit] SSH connections closed successfully (interactive)")
 
     except Exception as e:
         print(f"[cleanup_on_exit] Error during cleanup (interactive): {e}")
@@ -567,15 +718,19 @@ _rna_classes.extend(
 
 
 def register():
-    #from ..utils import redraw
-    bpy.app.handlers.load_pre.append(cleanup_on_exit)        
+    global _session
+
+    # Close the session when Blender exits (Python finalization)
+    atexit.unregister(cleanup_on_exit)
+    atexit.register(cleanup_on_exit)
 
     for cls in _rna_classes:
         bpy.utils.register_class(cls)
 
     scene = bpy.types.Scene
     
-    scene.raas_interactive_session = raas_connection.RaasInteractiveSession()
+    _session = raas_connection.RaasInteractiveSession()
+    scene.raas_interactive_session = _session
 
     #################################
     # Delete raas_config_functions
@@ -609,12 +764,13 @@ def register():
     #################################
 
 def unregister():
+    global _session
 
-    if cleanup_on_exit in bpy.app.handlers.load_pre:
-        bpy.app.handlers.load_pre.remove(cleanup_on_exit)
-    
-    # Also cleanup immediately on addon disable
+    atexit.unregister(cleanup_on_exit)
+
+    # Stop the interactive session when the add-on is disabled
     cleanup_on_exit()
+    _session = None
 
     for cls in _rna_classes:
         try:
@@ -622,7 +778,17 @@ def unregister():
         except RuntimeError:
             log.warning('Unable to unregister class %r, probably already unregistered', cls)
 
-    # try:
-    #     del bpy.types.WindowManager.raas_status
-    # except AttributeError:
-    #     pass
+    # Remove the scene properties of this add-on
+    for name in ('raas_interactive_command', 'raas_interactive_type',
+                 'raas_interactive_cyclesphi_type', 'raas_interactive_cyclesphi_file',
+                 'raas_interactive_session'):
+        try:
+            delattr(bpy.types.Scene, name)
+        except AttributeError:
+            pass
+
+    # Give the configuration back to BRaaS-HPC (it was replaced in register())
+    try:
+        bpy.types.Scene.raas_config_functions = braas_hpc.raas_config.RaasConfigFunctions()
+    except Exception:
+        log.warning('Unable to restore the BRaaS-HPC configuration functions')

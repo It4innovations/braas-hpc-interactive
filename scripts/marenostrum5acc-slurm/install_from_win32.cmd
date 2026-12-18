@@ -7,7 +7,7 @@ REM # (at your option) any later version.
 REM #
 REM # This program is distributed in the hope that it will be useful, but
 REM # WITHOUT ANY WARRANTY; without even the implied warranty of
-REM # MERCHANTIBILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+REM # MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
 REM # General Public License for more details.
 REM #
 REM # You should have received a copy of the GNU General Public License

@@ -1,0 +1,84 @@
+--- a/viewer/blender/blender.cpp	2026-12-17 16:15:11.000000000 +0100
++++ b/viewer/blender/blender.cpp	2026-12-17 16:16:03.182906500 +0100
+@@ -146,8 +146,8 @@
+ 
+ 	void initAllGPUs()
+ 	{
+-#if __APPLE__
+-		// no cuda on mac
++#if __APPLE__ || !HS_HAVE_CUDA
++		// no cuda on mac / CPU build
+ #else
+ 		int numGPUs = 0;
+ 		cudaGetDeviceCount(&numGPUs);
+@@ -204,7 +204,7 @@
+ 
+ 	std::string getPhysicalString(int gpuID)
+ 	{
+-#ifdef __APPLE__
++#if defined(__APPLE__) || !HS_HAVE_CUDA
+ 		return "<cpu>";
+ #else
+ 		cudaDeviceProp props;
+@@ -221,7 +221,7 @@
+ 	std::vector<int> selectGPUs(mpi::Comm& world, int localRank, int localSize)
+ 	{
+ 		const char* hcd = getenv("HS_CUDA_DEVICES");
+-#ifdef __APPLE__
++#if defined(__APPLE__) || !HS_HAVE_CUDA
+ 		return { -1 };
+ #else
+ 		const char* cvd = getenv("CUDA_VISIBLE_DEVICES");
+@@ -353,15 +353,17 @@
+ 	}
+ 
+ 	// Print GPU devices
+-	int device_count;
+-	cudaGetDeviceCount(&device_count);
++	int device_count = 0;
+ 	std::string dev_properties = " (";
++#if HS_HAVE_CUDA
++	cudaGetDeviceCount(&device_count);
+ 
+ 	for (int i = 0; i < device_count; ++i) {
+ 		cudaDeviceProp deviceProp;
+ 		cudaGetDeviceProperties(&deviceProp, i);
+ 		dev_properties += std::to_string(deviceProp.pciBusID) + std::string(":") + std::to_string(deviceProp.pciDeviceID) + std::string(",");
+ 	}
++#endif
+ 	dev_properties += ")";
+ 
+ 	std::cout << "#hv: rank: " << world.rank << ", GPU devices: " << device_count << dev_properties << std::endl; fflush(0);
+@@ -728,6 +730,7 @@
+ 					fromCL.fbSize.x = g_renderengine_data_rcv.width;
+ 					fromCL.fbSize.y = g_renderengine_data_rcv.height;
+ 
++#if HS_HAVE_CUDA
+ 					cudaSetDevice(0);
+ 
+ 					if (fbPointer)
+@@ -737,6 +740,12 @@
+ 						cudaMalloc(&fbPointer, fromCL.fbSize.x * fromCL.fbSize.y * sizeof(uint32_t));
+ 					else
+ 						cudaMallocManaged(&fbPointer, fromCL.fbSize.x * fromCL.fbSize.y * sizeof(uint32_t));
++#else
++					// CPU build: the frame buffer is in host memory
++					if (fbPointer)
++						free(fbPointer);
++					fbPointer = malloc(fromCL.fbSize.x * fromCL.fbSize.y * sizeof(uint32_t));
++#endif
+ 
+ 					renderer->resize(fromCL.fbSize, (uint32_t*)fbPointer);
+ 				}
+@@ -802,9 +811,11 @@
+ 			/////////////////////////////////////////////////
+ 			total_samples++;
+ 
++#if HS_HAVE_CUDA
+ 			cudaDeviceSynchronize();
+ 
+ 			cudaSetDevice(0);
++#endif
+ 
+ #ifdef WITH_CLIENT_GPUJPEG     
+ 			blenderClientTcp.send_gpujpeg((char*)fbPointer, pixels_buf_empty.data(), fromCL.fbSize.x, fromCL.fbSize.y);

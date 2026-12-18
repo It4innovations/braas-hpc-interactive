@@ -1,18 +1,26 @@
 #!/bin/bash
 
-# TODO: Update this script
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program. If not, see <http://www.gnu.org/licenses/>.
 
-ml Python/3.12.3-GCCcore-14.2.0
-ml tbb/2021.11.0-GCCcore-12.3.0
-ml Mesa/24.1.3-GCCcore-13.3.0
+# (c) IT4Innovations, VSB-TUO
 
-ml CMake/3.31.3-GCCcore-14.2.0
-ml OpenMPI/5.0.5-NVHPC-24.3-CUDA-12.3.0
-ml CUDA/12.8.0
-ml GCC/14.2.0
+# Placeholder: the pynari server is not implemented for karolina-slurm (GPU) yet.
+# The add-on refuses this combination before starting it (see "Supported
+# combinations" in README.md). Started by hand, it fails with a clear error
+# instead of running something half-working.
 
-export SITEPKG=$(python -c "import site; print(site.getusersitepackages())")
-echo ${SITEPKG}
-export LD_LIBRARY_PATH=${SITEPKG}/braas_hpc_renderengine_dll:${SITEPKG}:$LD_LIBRARY_PATH
-
-python command.py > command.log 2>&1
+MSG="ERROR: the pynari interactive server is not implemented for karolina-slurm (GPU) yet (placeholder script $(basename "$0"))."
+echo "${MSG}" >&2
+echo "${MSG}" >> "${PWD}/command.log" 2>/dev/null
+exit 1

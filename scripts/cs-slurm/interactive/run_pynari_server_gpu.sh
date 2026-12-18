@@ -1,14 +1,26 @@
 #!/bin/bash
 
-# TODO: Update this script
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program. If not, see <http://www.gnu.org/licenses/>.
 
-module use /mnt/proj3/open-28-64/blender/salomon/projects/ingo/easybuild_cs_p06/modules/all
+# (c) IT4Innovations, VSB-TUO
 
-ml Python/3.11.3-GCCcore-12.2.0
-ml OpenMPI/4.1.6-NVHPC-23.11-CUDA-12.2.0
+# Placeholder: the pynari server is not implemented for cs-slurm (GPU) yet.
+# The add-on refuses this combination before starting it (see "Supported
+# combinations" in README.md). Started by hand, it fails with a clear error
+# instead of running something half-working.
 
-export SITEPKG=$(python -c "import site; print(site.getusersitepackages())")
-echo ${SITEPKG}
-export LD_LIBRARY_PATH=${SITEPKG}/braas_hpc_renderengine_dll:${SITEPKG}:$LD_LIBRARY_PATH
-
-python command.py > command.log 2>&1
+MSG="ERROR: the pynari interactive server is not implemented for cs-slurm (GPU) yet (placeholder script $(basename "$0"))."
+echo "${MSG}" >&2
+echo "${MSG}" >> "${PWD}/command.log" 2>/dev/null
+exit 1

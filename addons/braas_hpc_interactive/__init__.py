@@ -5,7 +5,7 @@
 #
 # This program is distributed in the hope that it will be useful, but
 # WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTIBILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
 # General Public License for more details.
 #
 # You should have received a copy of the GNU General Public License
@@ -13,20 +13,35 @@
 
 # (c) IT4Innovations, VSB-TUO
 
+"""BRaaS-HPC-Interactive: interactive rendering on HPC clusters for BRaaS-HPC.
+
+Extends the BRaaS-HPC add-on (which must be enabled) with interactive sessions:
+a server (BlenderPhi, CyclesPhi, HayStack or pynari) is started in a running
+job on a compute node and is reached from Blender over an SSH tunnel.
+
+Modules:
+    raas_pref       - add-on preferences (scripts repository, installation)
+    raas_render     - UI panels and operators of the interactive session
+    raas_jobs       - commands that start the interactive server in a job
+    raas_connection - SSH tunnels / remote commands (paramiko, asyncssh, ssh)
+    raas_config     - per-cluster interactive scripts, overrides of BRaaS-HPC config
+"""
+
 bl_info = {
     "name" : "BRaaS-HPC-Interactive",
     "author" : "Milan Jaros, Petr Strakos, Lubomir Riha",
     "description" : "Rendering-as-a-service for Blender on HPC with Interactive support",
-    "blender" : (5, 0, 0),
-    "version" : (5, 1, 1),
+    "blender" : (5, 2, 0),
+    "version" : (5, 2, 0),
     "location" : "Addon Preferences panel",
-    "wiki_url" : "https://github.com/It4innovations/braas-hpc-interactive/",
+    "doc_url" : "https://github.com/It4innovations/braas-hpc-interactive/",
     "category" : "System",
 }
 
 import logging
 
 log = logging.getLogger(__name__)
+
 
 def register():
     """Late-loads and registers the Blender-dependent submodules."""
@@ -35,17 +50,18 @@ def register():
     from . import raas_render
 
     raas_pref.register()
-    raas_render.register()    
+    raas_render.register()
+
 
 def unregister():
-    """unregister."""
+    """Unregisters the submodules in reverse order; a RuntimeError from
+    classes that are already unregistered is ignored."""
 
     from . import raas_pref
     from . import raas_render
-    
-    try:
-        raas_pref.unregister()
-        raas_render.unregister() 
-    except RuntimeError:
-        pass
 
+    for module in (raas_render, raas_pref):
+        try:
+            module.unregister()
+        except RuntimeError:
+            pass

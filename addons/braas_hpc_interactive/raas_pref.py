@@ -2,7 +2,7 @@
 #
 #  This program is free software; you can redistribute it and/or
 #  modify it under the terms of the GNU General Public License
-#  as published by the Free Software Foundation; either version 2
+#  as published by the Free Software Foundation; either version 3
 #  of the License, or (at your option) any later version.
 #
 #  This program is distributed in the hope that it will be useful,
@@ -11,8 +11,7 @@
 #  GNU General Public License for more details.
 #
 #  You should have received a copy of the GNU General Public License
-#  along with this program; if not, write to the Free Software Foundation,
-#  Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
+#  along with this program.  If not, see <https://www.gnu.org/licenses/>.
 #
 # ##### END GPL LICENSE BLOCK #####
 
@@ -45,65 +44,82 @@ log = logging.getLogger(__name__)
 
 @functools.lru_cache()
 def factor(factor: float) -> dict:
-    """Construct keyword argument for UILayout.split().
-
-    On Blender 2.8 this returns {'factor': factor}, and on earlier Blenders it returns
-    {'percentage': factor}.
-    """
-    if bpy.app.version < (2, 80, 0):
-        return {'percentage': factor}
+    """Construct the keyword argument for UILayout.split(), i.e. {'factor': factor}."""
     return {'factor': factor}
 
 ################################################################
 
 class RAASINTERACTIVE_OT_install_scripts(Operator):
+    """Clone the interactive scripts (and install BlenderPhi) on all enabled clusters.
+
+    Uses the cluster presets of BRaaS-HPC: every cluster with an enabled preset
+    is installed once, with its first enabled preset. The "installed" flag is
+    set only when all clusters succeeded; ``update`` reinstalls even if the
+    scripts are already installed.
+    """
     bl_idname = 'raas_interactive.install_scripts'
     bl_label = 'Install scripts on the cluster'
-    bl_description = ("Install scripts")
+    bl_description = ("Install (or update) the interactive scripts on all enabled clusters")
+
+    update: BoolProperty(
+        name='Update',
+        description='Reinstall the scripts even if they are already installed',
+        default=False,
+        options={'SKIP_SAVE'}
+    ) # type: ignore
 
     def execute(self, context):
-        for cl in braas_hpc.raas_config.Cluster_items:
+        prefs = preferences()
+        functions = context.scene.raas_config_functions
+
+        if prefs.raas_interactive_scripts_installed and not self.update:
+            self.report({'INFO'}, "Scripts are already installed")
+            return {"FINISHED"}
+
+        if not braas_hpc.raas_connection.valid_remote_install_path(prefs.raas_interactive_scripts_remote_path, 'braas-hpc-interactive'):
+            self.report({'ERROR'}, "Scripts remote path is not valid (e.g. ~/braas-hpc-interactive)")
+            return {"CANCELLED"}
+
+        # First enabled preset of each cluster
+        presets = {}
+        for p in braas_hpc.raas_pref.preferences().cluster_presets:
+            if p.is_enabled and p.cluster_name not in presets:
+                presets[p.cluster_name] = p
+
+        if not presets:
+            self.report({'ERROR'}, "No enabled cluster preset in BRaaS-HPC")
+            return {"CANCELLED"}
+
+        for cluster_name, p in presets.items():
             try:
-                #presets_tuples = [(p.cluster_name, p.is_enabled) for p in preferences().cluster_presets] 
-                
-                for p in braas_hpc.raas_pref.preferences().cluster_presets:
-                    if p.cluster_name == cl[0] and p.is_enabled and preferences().raas_interactive_scripts_installed == False:
-                        
-                        # Install scripts
-                        self.report({'INFO'}, "Install scripts on '%s'" % (cl[0]))
-                        #cmd = raas_config.GetGitAddonCommand(preferences().raas_scripts_repository, preferences().raas_scripts_repository_branch)
-                        cmd = context.scene.raas_config_functions.call_get_git_addon_command_interactive(preferences().raas_interactive_scripts_repository, preferences().raas_interactive_scripts_repository_branch)
-                        if len(cmd) > 0:
-                            #server = raas_config.GetServerFromType(cl[0])
-                            server = context.scene.raas_config_functions.call_get_server_from_type(cl[0])
-                            braas_hpc.raas_connection.ssh_command_sync(server, cmd, p)
+                server = functions.call_get_server_from_type(cluster_name)
 
-                        if len(preferences().raas_interactive_blenderphi_link) > 0:
-                            # Install BlenderPhi
-                            self.report({'INFO'}, "Install BlenderPhi on '%s'" % (cl[0]))
-                            cmd = context.scene.raas_config_functions.call_get_blenderphi_install_command(p, preferences().raas_interactive_blenderphi_link)
-                            if len(cmd) > 0:
-                                #server = raas_config.GetServerFromType(cl[0])
-                                server = context.scene.raas_config_functions.call_get_server_from_type(cl[0])
-                                braas_hpc.raas_connection.ssh_command_sync(server, cmd, p)
+                # Install scripts (git clone into the scripts remote path)
+                self.report({'INFO'}, "Install scripts on '%s'" % cluster_name)
+                cmd = functions.call_get_git_addon_command_interactive(prefs.raas_interactive_scripts_repository, prefs.raas_interactive_scripts_repository_branch)
+                if len(cmd) > 0:
+                    braas_hpc.raas_connection.ssh_command_sync(server, cmd, p)
 
-                            #preferences().raas_blender_installed = True
-
-                        preferences().raas_interactive_scripts_installed = True
-
-                        break
+                if len(prefs.raas_interactive_blenderphi_link) > 0:
+                    # Install BlenderPhi (~/blenderphi)
+                    self.report({'INFO'}, "Install BlenderPhi on '%s'" % cluster_name)
+                    cmd = functions.call_get_blenderphi_install_command(p, prefs.raas_interactive_blenderphi_link)
+                    if len(cmd) > 0:
+                        braas_hpc.raas_connection.ssh_command_sync(server, cmd, p)
 
             except Exception as e:
                 import traceback
                 traceback.print_exc()
 
-                self.report({'ERROR'}, "Problem with %s: %s: %s" %
-                            (self.bl_label, e.__class__, e))
+                self.report({'ERROR'}, "Problem with %s on '%s': %s: %s" %
+                            (self.bl_label, cluster_name, e.__class__, e))
                 self.report({'ERROR'}, "Scripts could not be installed.")
                 return {"CANCELLED"}
 
-        self.report({'INFO'}, "'%s' finished" % (self.bl_label))
-        return {"FINISHED"} 
+        prefs.raas_interactive_scripts_installed = True
+
+        self.report({'INFO'}, "'%s' finished (%s)" % (self.bl_label, ', '.join(presets.keys())))
+        return {"FINISHED"}
 
 ##################################################################           
     
@@ -122,6 +138,13 @@ class RaasInteractivePreferences(AddonPreferences):
     raas_interactive_scripts_repository_branch: StringProperty(
         name='Branch',
         default='main'
+    ) # type: ignore
+
+    # Remote directory of the interactive scripts (replaced on (re)installation)
+    raas_interactive_scripts_remote_path: StringProperty(
+        name='Scripts remote path',
+        description='Directory on the cluster for the interactive scripts, e.g. ~/braas-hpc-interactive',
+        default='~/braas-hpc-interactive'
     ) # type: ignore
 
     raas_interactive_blenderphi_link: StringProperty(
@@ -143,7 +166,10 @@ class RaasInteractivePreferences(AddonPreferences):
         rep_box = rep_box1.row(align=True)
         # rep_box.enabled = True
         rep_box.prop(self, 'raas_interactive_scripts_repository_branch', text='')
-        # box = layout.box()
+
+        rep_split = box.split(**factor(0.25), align=True)
+        rep_split.label(text='Scripts remote path:')
+        rep_split.row(align=True).prop(self, 'raas_interactive_scripts_remote_path', text='')
 
         rep_split = box.split(**factor(0.25), align=True)
         rep_split.label(text='Link (BlenderPhi):')
@@ -152,7 +178,7 @@ class RaasInteractivePreferences(AddonPreferences):
         rep_box.prop(self, 'raas_interactive_blenderphi_link', text='')
 
         rep_split = box.split(**factor(0.25), align=True)
-        rep_split.label(text='Manual Installation / Scripts allready installed:')
+        rep_split.label(text='Manual Installation / Scripts already installed:')
         rep_box1 = rep_split.row(align=True)
         rep_box = rep_box1.row(align=True)
         rep_box.prop(self, 'raas_interactive_scripts_installed', text='')
@@ -165,17 +191,15 @@ class RaasInteractivePreferences(AddonPreferences):
                             icon="CONSOLE", text="Install scripts on the cluster(s)")
         else:
             box.operator(RAASINTERACTIVE_OT_install_scripts.bl_idname,
-                            icon="CONSOLE", text="Update scripts on the cluster(s)")        
+                            icon="CONSOLE", text="Update scripts on the cluster(s)").update = True        
 
 def ctx_preferences():
-    """Returns bpy.context.preferences in a 2.79-compatible way."""
-    try:
-        return bpy.context.preferences
-    except AttributeError:
-        return bpy.context.user_preferences
+    """Returns bpy.context.preferences."""
+    return bpy.context.preferences
 
 
 def preferences() -> RaasInteractivePreferences:
+    """Return the preferences of this add-on."""
     return ctx_preferences().addons[ADDON_NAME].preferences
 
 def register():

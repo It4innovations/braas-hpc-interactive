@@ -152,3 +152,16 @@ cython_debug/
 #.idea/
 *.xz
 *.zip
+# Local repositories of the interactive software builds (personal forks)
+scripts/lumi-slurm/sw/repos.sh
+scripts/*/sw/repos.sh
+
+# Editors, OS and Blender backup files
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
+Thumbs.db
+*.blend1
+*.blend@
