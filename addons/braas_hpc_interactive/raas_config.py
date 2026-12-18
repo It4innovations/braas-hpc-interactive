@@ -209,7 +209,7 @@ _IMPLEMENTED_SERVERS = {
     'CYCLESPHI': {},
     'HAYSTACK': {'LUMI': ('cpu',), 'LEONARDO': ('gpu',), 'JUPITER': ('gpu',), 'POLARIS': ('gpu',),
                  'AURORA': ('gpu',), 'BARBORANG': ('cpu',)},
-    'PYNARI': {'LUMI': ('cpu',), 'LEONARDO': ('gpu',), 'JUPITER': ('gpu',), 'POLARIS': ('gpu',),
+    'PYNARI': {'LUMI': ('cpu', 'gpu'), 'LEONARDO': ('gpu',), 'JUPITER': ('gpu',), 'POLARIS': ('gpu',),
                'AURORA': ('gpu',), 'BARBORANG': ('cpu',)},
 }
 
@@ -291,16 +291,34 @@ def CheckInteractiveSupport(cluster_type, job_type, interactive_type, functions=
     return None
 
 
-def GetInteractiveScriptsRemotePath():
-    """Return the remote directory of the braas-hpc-interactive scripts (preference)."""
+def GetInteractiveScriptsRemotePath(preset=None):
+    """Return the remote directory of the braas-hpc-interactive scripts: the one
+    of the cluster preset ``preset`` of BRaaS-HPC, else the common one (preference)."""
     try:
         from . import raas_pref
-        path = raas_pref.preferences().raas_interactive_scripts_remote_path
-        if path:
-            return path.rstrip('/')
+        return raas_pref.scripts_path_for_preset(preset)
     except Exception:
-        pass
-    return DEFAULT_SCRIPTS_REMOTE_PATH
+        return DEFAULT_SCRIPTS_REMOTE_PATH
+
+
+def _preset_of_cluster(cluster_type):
+    """The cluster preset of BRaaS-HPC used for a new job on ``cluster_type``:
+    the selected one if it is of that cluster, else its first enabled one (None if none)."""
+    pref = braas_hpc.raas_pref
+    try:
+        current = pref.current_preset()
+    except Exception:
+        current = None
+    if current is not None and current.cluster_name == cluster_type:
+        return current
+    try:
+        presets = pref.preferences().cluster_presets
+    except Exception:
+        return None
+    for p in presets:
+        if p.is_enabled and p.cluster_name == cluster_type:
+            return p
+    return None
 
 
 def GetDAQueueScript(ClusterId, CommandTemplateId, braas_hpc_remote_path=None):
@@ -317,9 +335,10 @@ def GetDAQueueScript(ClusterId, CommandTemplateId, braas_hpc_remote_path=None):
         if scripts_dir not in {d for d, _job_types in _INTERACTIVE_CLUSTERS.values()}:
             # a cluster of BRaaS-HPC without interactive scripts
             return None, None
+        path = GetInteractiveScriptsRemotePath(_preset_of_cluster(_cluster_type_of_id(ClusterId)))
         if template == _INTERACTIVE_TEMPLATE_CPU:
-            return cpu_cores, f'{GetInteractiveScriptsRemotePath()}/scripts/{scripts_dir}/run_interactive_cpu.sh'
-        return gpu_cores, f'{GetInteractiveScriptsRemotePath()}/scripts/{scripts_dir}/run_interactive_gpu.sh'
+            return cpu_cores, f'{path}/scripts/{scripts_dir}/run_interactive_cpu.sh'
+        return gpu_cores, f'{path}/scripts/{scripts_dir}/run_interactive_gpu.sh'
 
     if braas_hpc_remote_path is None:
         pref = braas_hpc.raas_pref
@@ -444,7 +463,17 @@ def GetDAInteractiveScript(context):
         return None
 
     device = 'gpu' if job_type == 'JOB_GPU' else 'cpu'
-    return f'{GetInteractiveScriptsRemotePath()}/scripts/{scripts_dir}/interactive/run_{raas_interactive_type.lower()}_server_{device}.sh'
+    # the scripts directory of the job's cluster preset (as for the job's other commands)
+    preset = None
+    try:
+        presets = braas_hpc.raas_pref.preferences().cluster_presets
+        index = find_job_preset_index(presets, cluster_type, info.get('job_allocation'), info.get('job_partition'),
+                                      getattr(context.scene, 'raas_cluster_presets_index', -1))
+        preset = presets[index]
+    except Exception:
+        preset = _preset_of_cluster(cluster_type)
+    path = GetInteractiveScriptsRemotePath(preset)
+    return f'{path}/scripts/{scripts_dir}/interactive/run_{raas_interactive_type.lower()}_server_{device}.sh'
 
 
 def GetDASupportSSHProxyJump(context):
@@ -476,6 +505,12 @@ def GetDAJobSpecialFlags(context, ClusterId, CommandTemplateId, pid_queue):
             and InteractiveGpuGres(_cluster_type_of_id(ClusterId), 'JOB_GPU')
             and '--gres' not in flags):
         flags += ' --gres=gpu:1'  # fixed number of GPUs
+    # LUMI-G shared nodes (small-g): 1 CPU by default, here the CPUs of one GCD
+    if (CommandTemplateId - 10 * ClusterId == _INTERACTIVE_TEMPLATE_GPU
+            and _cluster_type_of_id(ClusterId) == 'LUMI'
+            and pid_queue in getattr(braas_hpc.raas_config, 'LUMI_SHARED_GPU_PARTITIONS', ())
+            and ' -c ' not in flags):
+        flags += ' -c 7'
     return flags
 
 
@@ -546,9 +581,10 @@ class RaasInteractiveConfigFunctions(braas_hpc.raas_config.RaasConfigFunctions):
         """Creates an interactive job with the given context and token"""
         return await self.create_job_interactive(context, token)
 
-    def call_get_git_addon_command_interactive(self, repository, branch):
-        """Gets the command installing the interactive scripts"""
-        return self.get_git_addon_command_interactive(repository, branch)
+    def call_get_git_addon_command_interactive(self, repository, branch, remote_path=None):
+        """Gets the command installing the interactive scripts (into remote_path,
+        default: the common scripts remote path)"""
+        return self.get_git_addon_command_interactive(repository, branch, remote_path)
 
     def call_get_blenderphi_install_command(self, preset, url_link):
         """Gets the BlenderPhi install command"""

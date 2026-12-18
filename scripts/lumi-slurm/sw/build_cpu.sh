@@ -138,10 +138,13 @@ for stage in ${STAGES}; do
   env)
     cat > ${SW}/env.sh <<ENV
 # Environment of the interactive CPU servers (written by build_cpu.sh)
+# module load does not end with 0 everywhere: without set -e here
+case \$- in *e*) _braas_hpc_errexit=1; set +e ;; *) _braas_hpc_errexit= ;; esac
 module load ${MODULES} >/dev/null 2>&1
 export PATH=${P}/bin:\${PATH}
 export LD_LIBRARY_PATH=${P}/lib64:${P}/lib:\${LD_LIBRARY_PATH}
 export PYTHONPATH=${P}/python:${P}/lib64:\${PYTHONPATH}
+[ -z "\${_braas_hpc_errexit}" ] || set -e; unset _braas_hpc_errexit
 ENV
     echo "written ${SW}/env.sh" ;;
   *) echo "unknown stage ${stage}"; exit 1 ;;

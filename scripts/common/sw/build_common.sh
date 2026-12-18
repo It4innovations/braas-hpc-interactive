@@ -178,12 +178,15 @@ for stage in ${STAGES}; do
   env)
     {
       echo "# Environment of the interactive servers on ${SW_CLUSTER} (written by build.sh, backend ${SW_BACKEND})"
+      echo "# /etc/profile and module load do not end with 0 everywhere: without set -e here"
+      echo 'case $- in *e*) _braas_hpc_errexit=1; set +e ;; *) _braas_hpc_errexit= ;; esac'
       echo "type module >/dev/null 2>&1 || . /etc/profile >/dev/null 2>&1"
       for d in ${SW_MODULE_USE}; do echo "module use ${d} >/dev/null 2>&1"; done
       echo "module load ${SW_MODULES} >/dev/null 2>&1"
       echo "export PATH=${P}/bin:\${PATH}"
       echo "export LD_LIBRARY_PATH=${P}/lib64:${P}/lib:\${LD_LIBRARY_PATH}"
       echo "export PYTHONPATH=${P}/python:${P}/lib64:\${PYTHONPATH}"
+      echo '[ -z "${_braas_hpc_errexit}" ] || set -e; unset _braas_hpc_errexit'
     } > ${SW}/env.sh
     echo "written ${SW}/env.sh" ;;
   *) echo "unknown stage ${stage}"; exit 1 ;;

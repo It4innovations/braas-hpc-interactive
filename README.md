@@ -26,7 +26,7 @@ The cluster scripts are in `scripts/<cluster>-<scheduler>/`. The job types are t
 |---|---|---|---|
 | KAROLINA, BARBORA, CS (IT4Innovations) | CPU, GPU | yes | no |
 | BARBORA NG (IT4Innovations) | CPU, GPU | yes | CPU |
-| LUMI (CSC) | CPU, GPU | yes | CPU (LUMI-C) |
+| LUMI (CSC) | CPU, GPU | yes | pynari: CPU (LUMI-C), GPU (LUMI-G, Visionaray HIP); HayStack: CPU (LUMI-C) |
 | LEONARDO (CINECA) | GPU | yes | GPU (A100) |
 | JUPITER (JSC) | GPU | yes (aarch64 BlenderPhi build needed) | GPU (GH200) |
 | MARENOSTRUM5 GPP (BSC) | CPU | yes | no |
@@ -49,7 +49,7 @@ The server scripts that are implemented (`scripts/<cluster>/interactive/run_<typ
 |---|---|---|---|---|
 | KAROLINA, BARBORA, CS | CPU, GPU | - | - | - |
 | BARBORA NG | CPU, GPU | CPU | CPU | - |
-| LUMI | CPU, GPU | CPU | CPU | - |
+| LUMI | CPU, GPU | CPU, GPU | CPU | - |
 | LEONARDO | GPU | GPU | GPU | - |
 | JUPITER | GPU | GPU | GPU | - |
 | MARENOSTRUM5 GPP | CPU | - | - | - |
@@ -135,7 +135,7 @@ The session keeps running when you open another .blend file; **Stop Interactive 
 ### pynari
 
 - Build the scene in the PYNARI Composer and use the **BRAAS HPC Output** node.
-- Keep **Library Name** `default`: the script then uses the ANARI device from `ANARI_LIBRARY`. The server scripts set it unless it is already set (for example to `helide`): `barney` (Barney OptiX renderer on the GPUs) on LEONARDO, JUPITER and POLARIS, `barney_cpu` (Barney CPU renderer) on LUMI, BARBORA NG and AURORA.
+- Keep **Library Name** `default`: the script then uses the ANARI device from `ANARI_LIBRARY`. The server scripts set it unless it is already set (for example to `helide`): `barney` (Barney OptiX renderer on the GPUs) on LEONARDO, JUPITER and POLARIS, `barney_cpu` (Barney CPU renderer) on LUMI (CPU jobs), BARBORA NG and AURORA, `visionaray_hip` (Visionaray on the AMD MI250X GPUs) in GPU jobs on LUMI. The LUMI-G software (pynari, Barney CPU, Visionaray CPU and HIP) is installed by the PYNARI Composer add-on (Install pynari).
 - The generated script contains the port. It is taken from the RenderEngine **Port** when the code is generated: generate the code again after you change the port.
 
 ### HayStack

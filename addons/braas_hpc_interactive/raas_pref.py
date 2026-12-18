@@ -68,35 +68,47 @@ class RAASINTERACTIVE_OT_install_scripts(Operator):
         options={'SKIP_SAVE'}
     ) # type: ignore
 
+    cluster_name: StringProperty(
+        name='Cluster',
+        description='Install only on this cluster (empty: all enabled clusters)',
+        default='',
+        options={'SKIP_SAVE'}
+    ) # type: ignore
+
     def execute(self, context):
         prefs = preferences()
         functions = context.scene.raas_config_functions
 
-        if prefs.raas_interactive_scripts_installed and not self.update:
+        if prefs.raas_interactive_scripts_installed and not self.update and not self.cluster_name:
             self.report({'INFO'}, "Scripts are already installed")
             return {"FINISHED"}
-
-        if not braas_hpc.raas_connection.valid_remote_install_path(prefs.raas_interactive_scripts_remote_path, 'braas-hpc-interactive'):
-            self.report({'ERROR'}, "Scripts remote path is not valid (e.g. ~/braas-hpc-interactive)")
-            return {"CANCELLED"}
 
         # First enabled preset of each cluster
         presets = {}
         for p in braas_hpc.raas_pref.preferences().cluster_presets:
-            if p.is_enabled and p.cluster_name not in presets:
+            if p.is_enabled and p.cluster_name not in presets \
+                    and (not self.cluster_name or p.cluster_name == self.cluster_name):
                 presets[p.cluster_name] = p
 
         if not presets:
             self.report({'ERROR'}, "No enabled cluster preset in BRaaS-HPC")
             return {"CANCELLED"}
 
+        # The scripts directory of each cluster (its preset, else the common one)
+        for cluster_name, p in presets.items():
+            if not braas_hpc.raas_connection.valid_remote_install_path(scripts_path_for_preset(p, prefs), 'braas-hpc-interactive'):
+                self.report({'ERROR'}, "Scripts remote path of '%s' is not valid (e.g. ~/braas-hpc-interactive): %s"
+                            % (cluster_name, scripts_path_for_preset(p, prefs)))
+                return {"CANCELLED"}
+
         for cluster_name, p in presets.items():
             try:
                 server = functions.call_get_server_from_type(cluster_name)
 
                 # Install scripts (git clone into the scripts remote path)
-                self.report({'INFO'}, "Install scripts on '%s'" % cluster_name)
-                cmd = functions.call_get_git_addon_command_interactive(prefs.raas_interactive_scripts_repository, prefs.raas_interactive_scripts_repository_branch)
+                path = scripts_path_for_preset(p, prefs)
+                self.report({'INFO'}, "Install scripts on '%s' into %s" % (cluster_name, path))
+                cmd = functions.call_get_git_addon_command_interactive(prefs.raas_interactive_scripts_repository, prefs.raas_interactive_scripts_repository_branch, path)
                 if len(cmd) > 0:
                     braas_hpc.raas_connection.ssh_command_sync(server, cmd, p)
 
@@ -116,7 +128,8 @@ class RAASINTERACTIVE_OT_install_scripts(Operator):
                 self.report({'ERROR'}, "Scripts could not be installed.")
                 return {"CANCELLED"}
 
-        prefs.raas_interactive_scripts_installed = True
+        if not self.cluster_name:  # all clusters
+            prefs.raas_interactive_scripts_installed = True
 
         self.report({'INFO'}, "'%s' finished (%s)" % (self.bl_label, ', '.join(presets.keys())))
         return {"FINISHED"}
@@ -154,44 +167,69 @@ class RaasInteractivePreferences(AddonPreferences):
 
     def draw(self, context):
         layout = self.layout
+        section = getattr(braas_hpc.raas_pref, 'preferences_section', None)
 
-        box = layout.box()
-        box.label(text='Install scripts:')
-        rep_split = box.split(**factor(0.25), align=True)
-        rep_split.label(text='Git Repository (Scripts):')
-        rep_box1 = rep_split.row(align=True)
-        rep_box = rep_box1.row(align=True)
-        # rep_box.enabled = False
-        rep_box.prop(self, 'raas_interactive_scripts_repository', text='')
-        rep_box = rep_box1.row(align=True)
-        # rep_box.enabled = True
-        rep_box.prop(self, 'raas_interactive_scripts_repository_branch', text='')
+        def open_section(idname, title, icon, default_closed=False):
+            if section is not None:
+                return section(layout, idname, title, icon, default_closed)
+            box = layout.box()
+            box.label(text=title, icon=icon)
+            return box
 
-        rep_split = box.split(**factor(0.25), align=True)
-        rep_split.label(text='Scripts remote path:')
-        rep_split.row(align=True).prop(self, 'raas_interactive_scripts_remote_path', text='')
+        # Scripts: repository, common directory, installation
+        body = open_section("braas_hpc_interactive_scripts", "Interactive Scripts on the Clusters", 'IMPORT')
+        if body is not None:
+            col = _split_column(body)
+            row = col.row(align=True)
+            row.prop(self, 'raas_interactive_scripts_repository', text='Scripts Repository')
+            row.prop(self, 'raas_interactive_scripts_repository_branch', text='')
+            col.prop(self, 'raas_interactive_scripts_remote_path', text='Scripts Remote Path')
+            col.prop(self, 'raas_interactive_scripts_installed', text='Scripts Installed')
 
-        rep_split = box.split(**factor(0.25), align=True)
-        rep_split.label(text='Link (BlenderPhi):')
-        rep_box1 = rep_split.row(align=True)
-        rep_box = rep_box1.row(align=True)
-        rep_box.prop(self, 'raas_interactive_blenderphi_link', text='')
+            # Own scripts directory of the cluster presets (the common one when empty)
+            presets = [p for p in braas_hpc.raas_pref.preferences().cluster_presets if p.is_enabled]
+            if presets and hasattr(presets[0], PRESET_PATH_PROP):
+                box = body.box()
+                box.label(text='Scripts directory of the enabled cluster presets (empty: Scripts Remote Path):')
+                for p in presets:
+                    details = ', '.join(v for v in (p.allocation_name, p.raas_da_username) if v)
+                    split = box.split(**factor(0.3), align=True)
+                    split.label(text=p.cluster_name + (' (%s)' % details if details else ''))
+                    right = split.row(align=True)
+                    right.prop(p, PRESET_PATH_PROP, text='')
+                    op = right.operator(RAAS_INTERACTIVE_INSTALL_ID, icon='IMPORT', text='')
+                    op.cluster_name = p.cluster_name
+                    op.update = True
+                box.label(text='The button installs (git clone) the scripts on that cluster only', icon='INFO')
 
-        rep_split = box.split(**factor(0.25), align=True)
-        rep_split.label(text='Manual Installation / Scripts already installed:')
-        rep_box1 = rep_split.row(align=True)
-        rep_box = rep_box1.row(align=True)
-        rep_box.prop(self, 'raas_interactive_scripts_installed', text='')
-
-        if self.raas_interactive_scripts_installed == False: # or self.raas_blender_installed == False:
             if not self.raas_interactive_scripts_installed:
-                box.label(text='Scripts are not installed', icon='ERROR')
+                row = body.row()
+                row.alert = True
+                row.label(text='Scripts are not installed (or set Installed after a manual installation)', icon='ERROR')
+                body.operator(RAAS_INTERACTIVE_INSTALL_ID, icon='IMPORT',
+                              text="Install Scripts on All Clusters")
+            else:
+                body.operator(RAAS_INTERACTIVE_INSTALL_ID, icon='FILE_REFRESH',
+                              text="Update Scripts on All Clusters").update = True
 
-            box.operator(RAASINTERACTIVE_OT_install_scripts.bl_idname,
-                            icon="CONSOLE", text="Install scripts on the cluster(s)")
-        else:
-            box.operator(RAASINTERACTIVE_OT_install_scripts.bl_idname,
-                            icon="CONSOLE", text="Update scripts on the cluster(s)").update = True        
+        # BlenderPhi
+        body = open_section("braas_hpc_interactive_blenderphi", "BlenderPhi", 'BLENDER', default_closed=True)
+        if body is not None:
+            col = _split_column(body)
+            col.prop(self, 'raas_interactive_blenderphi_link', text='BlenderPhi Link')
+            body.label(text='Installed into ~/blenderphi together with the scripts (empty link: not installed)', icon='INFO')
+
+
+RAAS_INTERACTIVE_INSTALL_ID = 'raas_interactive.install_scripts'
+
+
+def _split_column(layout):
+    """Column with the labels on the left and the values on the right (as Blender's preferences)."""
+    col = layout.column()
+    col.use_property_split = True
+    col.use_property_decorate = False
+    return col
+
 
 def ctx_preferences():
     """Returns bpy.context.preferences."""
@@ -202,16 +240,49 @@ def preferences() -> RaasInteractivePreferences:
     """Return the preferences of this add-on."""
     return ctx_preferences().addons[ADDON_NAME].preferences
 
+
+# Property added to the cluster presets of BRaaS-HPC: the scripts directory of
+# this add-on on the cluster of the preset (like their "Scripts Remote Path")
+PRESET_PATH_PROP = 'raas_interactive_scripts_remote_path'
+DEFAULT_SCRIPTS_REMOTE_PATH = '~/braas-hpc-interactive'
+
+
+def scripts_path_for_preset(preset, prefs=None):
+    """Remote directory of the interactive scripts for a cluster preset of
+    BRaaS-HPC: its own path, else the common "Scripts remote path"."""
+    path = (getattr(preset, PRESET_PATH_PROP, '') or '').strip() if preset is not None else ''
+    if not path:
+        try:
+            prefs = prefs or preferences()
+            path = (prefs.raas_interactive_scripts_remote_path or '').strip()
+        except Exception:
+            path = ''
+    path = (path or DEFAULT_SCRIPTS_REMOTE_PATH).replace('\\', '/')
+    return path.rstrip('/') or path
+
+
 def register():
     """register."""
 
     bpy.utils.register_class(RAASINTERACTIVE_OT_install_scripts)
     bpy.utils.register_class(RaasInteractivePreferences)
 
+    braas_hpc.raas_pref.ClusterPresets.raas_interactive_scripts_remote_path = StringProperty(
+        name='Interactive Scripts Remote Path',
+        description=('Directory of the BRaaS-HPC-Interactive scripts on this cluster (optional), '
+                     'e.g. /project/user/braas-hpc-interactive. Empty: the common Scripts remote path'),
+        default='',
+    )
+
     return
 
 def unregister():
     """unregister."""
+
+    try:
+        del braas_hpc.raas_pref.ClusterPresets.raas_interactive_scripts_remote_path
+    except AttributeError:
+        pass
 
     bpy.utils.unregister_class(RAASINTERACTIVE_OT_install_scripts)
     bpy.utils.unregister_class(RaasInteractivePreferences)
