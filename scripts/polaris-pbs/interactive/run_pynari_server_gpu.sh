@@ -44,7 +44,8 @@ source "${SW_DIR}/env.sh"
 ###############################################
 # The ANARI device can be changed with ANARI_LIBRARY (e.g. "helide").
 export ANARI_LIBRARY=${ANARI_LIBRARY:-barney}
-echo "Node: $(hostname -s), CPUs: $(nproc), ANARI_LIBRARY: ${ANARI_LIBRARY}" >> ${LOG}
+echo "Node: $(hostname -s), CPUs: $(nproc), ANARI_LIBRARY: ${ANARI_LIBRARY}, SW: ${SW_DIR}" >> ${LOG}
+echo "python3: $(command -v python3) ($(python3 --version 2>&1)), modules: ${LOADEDMODULES}" >> ${LOG}
 nvidia-smi -L >> ${LOG} 2>&1
 
 # a previous server of this job may still be running
